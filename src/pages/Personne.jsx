@@ -4,10 +4,24 @@ import {
   getPersonnes, getFiches, getNotes, getHiddenNotes,
   deleteFiche, toggleNoteHidden, addFiche, addPersonne, slugify, resetServeur, getDette,
   getBopGlobal, setBopGlobal, getDettes, saveDettes, deletePersonne, archiveToAncienServeur,
-  annulerRemboursement,
+  annulerRemboursement, getServeurMonthReports, saveServeurMonthReports, setPersonneMensuel,
 } from '../db';
 import jsPDF from 'jspdf';
 import { saveAs } from 'file-saver';
+
+const todayStr = () => new Date().toISOString().slice(0, 10);
+const curMoisStr = () => new Date().toISOString().slice(0, 7);
+const fmtMois = (m) => {
+  if (!m) return '';
+  const [y, mo] = m.split('-');
+  const names = ['Jan','Fév','Mar','Avr','Mai','Jun','Jul','Aoû','Sep','Oct','Nov','Déc'];
+  return `${names[parseInt(mo, 10) - 1]} ${y}`;
+};
+const nextMonth = (mois) => {
+  const [y, m] = mois.split('-').map(Number);
+  if (m === 12) return `${y + 1}-01`;
+  return `${y}-${String(m + 1).padStart(2, '0')}`;
+};
 
 const fmt = (n) => Number(n || 0).toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const fmtDate = (d) => d ? d.split('-').reverse().join('/') : '';
@@ -30,6 +44,12 @@ export default function Personne() {
   const [detteInput, setDetteInput] = useState('');
   const [bopGlobal, setBopGlobalState] = useState(0);
   const [bopGlobalInput, setBopGlobalInput] = useState('');
+  const [selectedMois, setSelectedMois] = useState(null);
+  const [monthReports, setMonthReports] = useState({});
+  const [confirmValider, setConfirmValider] = useState(false);
+  const [msg, setMsg] = useState('');
+
+  const flash = (m) => { setMsg(m); setTimeout(() => setMsg(''), 2500); };
 
   const load = () => {
     const personnes = getPersonnes();
@@ -40,9 +60,13 @@ export default function Personne() {
     setHidden(getHiddenNotes());
     setDette(getDette(key));
     setBopGlobalState(getBopGlobal(key));
+    setMonthReports(getServeurMonthReports());
+    setSelectedMois((prev) => prev || curMoisStr());
   };
 
   useEffect(() => { load(); }, [key]);
+
+  const isMensuel = personne?.mensuel === true;
 
   const salaires = fiches.filter((f) => f.personne_key === key && f.type === 'salaire');
   const bopFiches = fiches.filter((f) => f.personne_key === key && f.type === 'bop');
@@ -50,22 +74,57 @@ export default function Personne() {
   // Cas 2 : fiches crédit générées par un remboursement d'une note d'une session passée
   const rembFiches = fiches.filter((f) => f.personne_key === key && f.type === 'remboursement_note');
   // IDs des notes ayant une fiche remboursement — utilisés pour les exclure des notes actives
-  // (robuste même si la note a rembourse=false suite à un bug de sync Drive)
   const rembNoteIds = new Set(rembFiches.map((f) => f.noteId).filter(Boolean));
   const notesRecues = notes.filter((n) => n.destinataire_key === key && !hidden.includes(n.id));
-  // Cas 1 : notes actives remboursées pendant la session (annulee+rembourse, visibles sur fiche)
-  const notesCase1 = notesRecues.filter((n) => n.rembourse && !n.etaitCacheeAvantRembourse);
   const notesRecuesAll = notes.filter((n) => n.destinataire_key === key);
 
-  const totalSalaires = salaires.reduce((a, b) => a + b.montant, 0);
+  // Month filter: in mensuel mode, show only the selected month
+  const mf = (item) => !isMensuel || (item.date || '').substring(0, 7) === selectedMois;
+  const salairesDisp = salaires.filter(mf);
+  const bopDisp = bopFiches.filter(mf);
+  const bkDisp = bkFiches.filter(mf);
+  const rembDisp = rembFiches.filter(mf);
+  const notesRecuesDisp = notesRecues.filter(mf);
+  // Cas 1 : notes remboursées pendant la session courante (affichées barrées)
+  const notesCase1 = notesRecuesDisp.filter((n) => n.rembourse && !n.etaitCacheeAvantRembourse);
+
+  // Build month list for the selector (all months with any data)
+  const allMonthsSet = new Set([curMoisStr()]);
+  [...salaires, ...bopFiches, ...bkFiches, ...rembFiches, ...notesRecues].forEach((x) => {
+    if (x.date) allMonthsSet.add(x.date.substring(0, 7));
+  });
+  const moisList = [...allMonthsSet].sort().reverse();
+
+  const totalSalaires = salairesDisp.reduce((a, b) => a + b.montant, 0);
   // Exclude annulée, reimbursed, and Cas2 notes — their credit is counted in totalRemb
-  const totalNotes = notesRecues.filter((n) => !n.annulee && !n.rembourse && !rembNoteIds.has(n.id)).reduce((a, b) => a + b.montant, 0);
-  const totalBop = bopFiches.reduce((a, b) => a + b.montant, 0);
-  const totalBk = bkFiches.reduce((a, b) => a + b.montant, 0);
-  const totalRemb = rembFiches.reduce((a, b) => a + Math.abs(b.montant), 0);
-  const totalGeneral = totalSalaires + totalNotes + totalRemb - totalBop - totalBk + dette;
+  const totalNotes = notesRecuesDisp.filter((n) => !n.annulee && !n.rembourse && !rembNoteIds.has(n.id)).reduce((a, b) => a + b.montant, 0);
+  const totalBop = bopDisp.reduce((a, b) => a + b.montant, 0);
+  const totalBk = bkDisp.reduce((a, b) => a + b.montant, 0);
+  const totalRemb = rembDisp.reduce((a, b) => a + Math.abs(b.montant), 0);
+  // Carry-over: in mensuel mode use month report if available, else fall back to global dette
+  const keyReports = monthReports[key] || {};
+  const reportDuMoisPrecedent = isMensuel
+    ? (keyReports[selectedMois] !== undefined ? keyReports[selectedMois] : dette)
+    : dette;
+  const totalGeneral = totalSalaires + totalNotes + totalRemb - totalBop - totalBk + reportDuMoisPrecedent;
 
   const handleAnnulerRemboursement = (noteId) => { annulerRemboursement(noteId); load(); };
+
+  const handleValiderMois = () => {
+    const reports = getServeurMonthReports();
+    const keyRep = reports[key] || {};
+    keyRep[nextMonth(selectedMois)] = totalGeneral < 0 ? totalGeneral : 0;
+    reports[key] = keyRep;
+    saveServeurMonthReports(reports);
+    setConfirmValider(false);
+    load();
+    flash(`✓ ${fmtMois(selectedMois)} validé — Report : ${totalGeneral < 0 ? fmt(totalGeneral) : '0,00'} €`);
+  };
+
+  const handleToggleMensuel = () => {
+    setPersonneMensuel(key, !isMensuel);
+    load();
+  };
 
   const handleReset = () => {
     resetServeur(key);
@@ -101,26 +160,26 @@ export default function Personne() {
 
   const handlePrint = () => {
     const nom = personne?.nom || key;
-    const activeNotes = notesRecues.filter((n) => !n.annulee && !n.rembourse && !rembNoteIds.has(n.id));
+    const activeNotes = notesRecuesDisp.filter((n) => !n.annulee && !n.rembourse && !rembNoteIds.has(n.id));
     const row = (cells, cls = '') => `<tr class="${cls}">${cells.map((c) => `<td>${c}</td>`).join('')}</tr>`;
     const rowH = (cells) => `<tr>${cells.map((c) => `<th>${c}</th>`).join('')}</tr>`;
 
-    const salairesRows = salaires.map((f) => row([fmtDate(f.date), fmt(f.montant) + ' €'])).join('');
+    const salairesRows = salairesDisp.map((f) => row([fmtDate(f.date), fmt(f.montant) + ' €'])).join('');
     const noteRows = activeNotes.map((n) => row([n.personne || '', fmtDate(n.date), fmt(n.montant) + ' €'])).join('');
     const case1Rows = notesCase1.map((n) => row([n.personne || '', fmtDate(n.date), fmt(n.montant) + ' €'], 'barre')).join('');
-    const rembRows = rembFiches.map((f) => row([f.notePersonne || '', fmtDate(f.noteDate || f.date), '+' + fmt(Math.abs(f.montant)) + ' €'])).join('');
+    const rembRows = rembDisp.map((f) => row([f.notePersonne || '', fmtDate(f.noteDate || f.date), '+' + fmt(Math.abs(f.montant)) + ' €'])).join('');
 
-    const bopSection = bopFiches.length ? `
+    const bopSection = bopDisp.length ? `
       <h3 class="bop-titre">BOP (déduit du total)</h3>
       <table><thead>${rowH(['Date', 'Montant'])}</thead><tbody>
-        ${bopFiches.map((f) => row([fmtDate(f.date), fmt(f.montant) + ' €'])).join('')}
+        ${bopDisp.map((f) => row([fmtDate(f.date), fmt(f.montant) + ' €'])).join('')}
         ${row(['Total BOP', fmt(totalBop) + ' €'], 'total-row')}
       </tbody></table>` : '';
 
-    const bkSection = bkFiches.length ? `
+    const bkSection = bkDisp.length ? `
       <h3 class="bk-titre">BK (déduit du total)</h3>
       <table><thead>${rowH(['Date', 'Montant'])}</thead><tbody>
-        ${bkFiches.map((f) => row([fmtDate(f.date), fmt(f.montant) + ' €'])).join('')}
+        ${bkDisp.map((f) => row([fmtDate(f.date), fmt(f.montant) + ' €'])).join('')}
         ${row(['Total BK', fmt(totalBk) + ' €'], 'total-row')}
       </tbody></table>` : '';
 
@@ -252,7 +311,7 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
     let rightY = y + rowH;
 
     // Salaires rows
-    salaires.forEach((f) => {
+    salairesDisp.forEach((f) => {
       drawRow(leftX, leftCols, leftY, [fmtDate(f.date), fmt(f.montant) + ' €']);
       leftY += rowH;
     });
@@ -261,7 +320,7 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
     leftY += rowH;
 
     // Notes clients rows — actives normales + Case 1 barrées
-    const activeNotes = notesRecues.filter((n) => !n.annulee && !n.rembourse && !rembNoteIds.has(n.id));
+    const activeNotes = notesRecuesDisp.filter((n) => !n.annulee && !n.rembourse && !rembNoteIds.has(n.id));
     activeNotes.forEach((n) => {
       drawRow(rightX, rightCols, rightY, [n.personne || '', fmtDate(n.date), fmt(n.montant) + ' €']);
       rightY += rowH;
@@ -275,7 +334,7 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
     rightY += rowH;
 
     // Notes remboursées (Case 2 uniquement : crédits session passée)
-    if (rembFiches.length > 0) {
+    if (rembDisp.length > 0) {
       doc.setFontSize(7.5);
       doc.setFont(undefined, 'bold');
       doc.setTextColor(37, 99, 235);
@@ -284,7 +343,7 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
       doc.setFont(undefined, 'normal');
       doc.rect(rightX, rightY, rightCols.reduce((a, c) => a + c.w, 0), rowH);
       rightY += rowH;
-      rembFiches.forEach((f) => {
+      rembDisp.forEach((f) => {
         drawRow(rightX, rightCols, rightY, [f.notePersonne || '', fmtDate(f.noteDate || f.date), '+' + fmt(Math.abs(f.montant)) + ' €']);
         rightY += rowH;
       });
@@ -296,7 +355,7 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
 
     // BOP section
     const sectionCols = [{ header: 'Date', w: 28 }, { header: 'Montant', w: 30 }];
-    if (bopFiches.length > 0) {
+    if (bopDisp.length > 0) {
       doc.setFontSize(8.5);
       doc.setFont(undefined, 'bold');
       doc.setTextColor(220, 38, 38);
@@ -305,7 +364,7 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
       doc.setTextColor(0, 0, 0);
       drawRow(margin, sectionCols, y, sectionCols.map((c) => c.header), true);
       y += rowH;
-      bopFiches.forEach((f) => {
+      bopDisp.forEach((f) => {
         drawRow(margin, sectionCols, y, [fmtDate(f.date), fmt(f.montant) + ' €']);
         y += rowH;
       });
@@ -314,7 +373,7 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
     }
 
     // BK section
-    if (bkFiches.length > 0) {
+    if (bkDisp.length > 0) {
       doc.setFontSize(8.5);
       doc.setFont(undefined, 'bold');
       doc.setTextColor(234, 88, 12);
@@ -323,7 +382,7 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
       doc.setTextColor(0, 0, 0);
       drawRow(margin, sectionCols, y, sectionCols.map((c) => c.header), true);
       y += rowH;
-      bkFiches.forEach((f) => {
+      bkDisp.forEach((f) => {
         drawRow(margin, sectionCols, y, [fmtDate(f.date), fmt(f.montant) + ' €']);
         y += rowH;
       });
@@ -368,16 +427,16 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
     const rows = [];
     rows.push(makeRow(['Date salaire', 'Montant sal.', 'Personne note', 'Montant note', 'BOP', 'BK'], true));
 
-    const maxLen = Math.max(salaires.length, notesRecues.filter(n => !n.annulee).length, bopFiches.length, bkFiches.length, 1);
-    const activeNotes = notesRecues.filter(n => !n.annulee);
+    const activeNotesW = notesRecuesDisp.filter(n => !n.annulee);
+    const maxLen = Math.max(salairesDisp.length, activeNotesW.length, bopDisp.length, bkDisp.length, 1);
     for (let i = 0; i < maxLen; i++) {
       rows.push(makeRow([
-        salaires[i] ? fmtDate(salaires[i].date) : '',
-        salaires[i] ? fmt(salaires[i].montant) + ' €' : '',
-        activeNotes[i] ? activeNotes[i].personne : '',
-        activeNotes[i] ? fmt(activeNotes[i].montant) + ' €' : '',
-        bopFiches[i] ? fmt(bopFiches[i].montant) + ' €' : '',
-        bkFiches[i] ? fmt(bkFiches[i].montant) + ' €' : '',
+        salairesDisp[i] ? fmtDate(salairesDisp[i].date) : '',
+        salairesDisp[i] ? fmt(salairesDisp[i].montant) + ' €' : '',
+        activeNotesW[i] ? activeNotesW[i].personne : '',
+        activeNotesW[i] ? fmt(activeNotesW[i].montant) + ' €' : '',
+        bopDisp[i] ? fmt(bopDisp[i].montant) + ' €' : '',
+        bkDisp[i] ? fmt(bkDisp[i].montant) + ' €' : '',
       ]));
     }
     rows.push(makeRow([
@@ -439,6 +498,18 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
             <div className="modal-actions">
               <button className="btn btn-secondary" onClick={() => setConfirmSupprimer(false)}>Annuler</button>
               <button className="btn btn-danger" onClick={() => { deletePersonne(key); navigate(-1); }}>Supprimer</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {confirmValider && (
+        <div className="modal-overlay">
+          <div className="modal-box">
+            <h3>Valider le mois {fmtMois(selectedMois)}</h3>
+            <p>Le total de {fmt(totalGeneral)} € sera reporté au mois suivant ({totalGeneral < 0 ? fmt(totalGeneral) : '0,00'} €).</p>
+            <div className="modal-actions">
+              <button className="btn btn-secondary" onClick={() => setConfirmValider(false)}>Annuler</button>
+              <button className="btn btn-primary" onClick={handleValiderMois}>Valider</button>
             </div>
           </div>
         </div>
@@ -505,10 +576,23 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
         </div>
       )}
 
+      {msg && (
+        <div style={{ background: '#dcfce7', color: '#16a34a', padding: '8px 16px', borderRadius: 8, marginBottom: 12, fontWeight: 600, fontSize: 13 }}>{msg}</div>
+      )}
+
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
         <h1 style={{ fontSize: 22, fontWeight: 700 }}>{personne.nom}</h1>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <button className="btn btn-danger" style={{ fontSize: 13 }} onClick={() => setConfirmReset(true)}>Réinitialiser</button>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            className="btn btn-secondary"
+            style={{ fontSize: 11, padding: '3px 8px' }}
+            onClick={handleToggleMensuel}
+            title={isMensuel ? 'Passer en mode standard (réinitialisation)' : 'Passer en mode mensuel (sans réinitialisation)'}
+          >{isMensuel ? 'Mode Mensuel ✓' : 'Mode Standard'}</button>
+          {isMensuel
+            ? <button className="btn btn-primary" style={{ fontSize: 13 }} onClick={() => setConfirmValider(true)}>Valider le mois</button>
+            : <button className="btn btn-danger" style={{ fontSize: 13 }} onClick={() => setConfirmReset(true)}>Réinitialiser</button>
+          }
           <button className="btn btn-primary" onClick={handlePrint}>Imprimer</button>
           <button className="btn btn-secondary" onClick={exportPDF}>Export PDF</button>
           <button className="btn btn-secondary" onClick={exportWord}>Export Word</button>
@@ -517,11 +601,30 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
         </div>
       </div>
 
+      {isMensuel && (
+        <div style={{ marginBottom: 16 }}>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {moisList.map((m) => (
+              <button
+                key={m}
+                onClick={() => setSelectedMois(m)}
+                style={{
+                  padding: '4px 12px', borderRadius: 20, fontSize: 12, cursor: 'pointer', border: 'none',
+                  background: m === selectedMois ? '#2563eb' : '#e5e7eb',
+                  color: m === selectedMois ? '#fff' : '#374151',
+                  fontWeight: m === selectedMois ? 700 : 400,
+                }}
+              >{fmtMois(m)}</button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Salaires */}
       <div className="card">
         <div className="card-title">Salaires</div>
-        {salaires.length === 0 && <div style={{ color: '#9ca3af', fontSize: 13 }}>Aucun salaire</div>}
-        {salaires.map((f) => (
+        {salairesDisp.length === 0 && <div style={{ color: '#9ca3af', fontSize: 13 }}>Aucun salaire</div>}
+        {salairesDisp.map((f) => (
           <div key={f.id} className="row-hover nota-row">
             <span style={{ flex: 1, color: '#6b7280', fontSize: 13 }}>{fmtDate(f.date)}</span>
             <span style={{ fontWeight: 600 }}>{fmt(f.montant)} €</span>
@@ -541,10 +644,10 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
             {showAnnulees ? 'Masquer annulées' : 'Voir annulées'}
           </button>
         </div>
-        {notesRecues.filter((n) => !rembNoteIds.has(n.id) && (n.rembourse || (!n.annulee || showAnnulees))).length === 0 && (
+        {notesRecuesDisp.filter((n) => !rembNoteIds.has(n.id) && (n.rembourse || (!n.annulee || showAnnulees))).length === 0 && (
           <div style={{ color: '#9ca3af', fontSize: 13 }}>Aucune note</div>
         )}
-        {notesRecues.filter((n) => !rembNoteIds.has(n.id) && (n.rembourse || (!n.annulee || showAnnulees))).map((n) => {
+        {notesRecuesDisp.filter((n) => !rembNoteIds.has(n.id) && (n.rembourse || (!n.annulee || showAnnulees))).map((n) => {
           const isCase1 = n.rembourse;
           return (
             <div key={n.id} className="row-hover nota-row" style={{ opacity: n.annulee && !isCase1 ? 0.5 : 1 }}>
@@ -567,10 +670,10 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
       </div>
 
       {/* Notes remboursées — Cas 2 : crédit issu d'un remboursement d'une note de session passée */}
-      {rembFiches.length > 0 && (
+      {rembDisp.length > 0 && (
         <div className="card" style={{ borderLeft: '4px solid #2563eb' }}>
           <div className="card-title" style={{ color: '#2563eb' }}>Remboursements reçus</div>
-          {rembFiches.map((f) => (
+          {rembDisp.map((f) => (
             <div key={f.id} className="row-hover nota-row">
               <span style={{ flex: 1, fontSize: 13 }}>
                 {f.notePersonne}
@@ -591,8 +694,8 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
       {/* BOP */}
       <div className="card" style={{ borderLeft: '4px solid #dc2626' }}>
         <div className="card-title" style={{ color: '#dc2626' }}>Pour BOP</div>
-        {bopFiches.length === 0 && <div style={{ color: '#9ca3af', fontSize: 13 }}>Aucune entrée</div>}
-        {bopFiches.map((f) => (
+        {bopDisp.length === 0 && <div style={{ color: '#9ca3af', fontSize: 13 }}>Aucune entrée</div>}
+        {bopDisp.map((f) => (
           <div key={f.id} className="row-hover nota-row">
             <span style={{ flex: 1, color: '#6b7280', fontSize: 13 }}>{fmtDate(f.date)}</span>
             <span style={{ fontWeight: 600, color: '#dc2626' }}>{fmt(f.montant)} €</span>
@@ -642,8 +745,8 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
       {/* BK */}
       <div className="card" style={{ borderLeft: '4px solid #ea580c' }}>
         <div className="card-title" style={{ color: '#ea580c' }}>Pour BK</div>
-        {bkFiches.length === 0 && <div style={{ color: '#9ca3af', fontSize: 13 }}>Aucune entrée</div>}
-        {bkFiches.map((f) => (
+        {bkDisp.length === 0 && <div style={{ color: '#9ca3af', fontSize: 13 }}>Aucune entrée</div>}
+        {bkDisp.map((f) => (
           <div key={f.id} className="row-hover nota-row">
             <span style={{ flex: 1, color: '#6b7280', fontSize: 13 }}>{fmtDate(f.date)}</span>
             <span style={{ fontWeight: 600, color: '#ea580c' }}>{fmt(f.montant)} €</span>
@@ -667,12 +770,23 @@ ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>
         </div>
       </div>
 
+      {isMensuel && (
+        <div style={{
+          background: reportDuMoisPrecedent < 0 ? '#fef2f2' : '#f0fdf4',
+          color: reportDuMoisPrecedent < 0 ? '#dc2626' : '#16a34a',
+          borderLeft: `4px solid ${reportDuMoisPrecedent < 0 ? '#dc2626' : '#16a34a'}`,
+          padding: '8px 16px', borderRadius: 8, marginBottom: 12, fontSize: 13, fontWeight: 600,
+        }}>
+          Report du mois précédent : {fmt(reportDuMoisPrecedent)} €
+        </div>
+      )}
+
       {/* Total Général */}
       <div className="blue-total" style={{ fontSize: 18, padding: '16px 20px' }}>
-        Total Général : {fmt(totalGeneral)} €
+        Total {isMensuel ? fmtMois(selectedMois) : 'Général'} : {fmt(totalGeneral)} €
         <div style={{ fontSize: 12, opacity: 0.8, marginTop: 4 }}>
           {fmt(totalSalaires)} (sal.) + {fmt(totalNotes)} (notes){totalRemb > 0 ? ` + ${fmt(totalRemb)} (remb.)` : ''} - {fmt(totalBop)} (BOP) - {fmt(totalBk)} (BK)
-          {dette !== 0 && ` + ${fmt(dette)} (report)`}
+          {reportDuMoisPrecedent !== 0 && ` + ${fmt(reportDuMoisPrecedent)} (report)`}
         </div>
       </div>
     </div>

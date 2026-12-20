@@ -25,6 +25,7 @@ export function getAllData() {
     ancienServeurs: getAncienServeurs(),
     ancienServeurEntries: getAncienServeurEntries(),
     pierreMonthReports: getPierreMonthReports(),
+    serveurMonthReports: getServeurMonthReports(),
     resetAt: Number(localStorage.getItem('resetAt') || 0),
   };
 }
@@ -96,6 +97,11 @@ export function setAllData(data) {
   if (data?.pierreMonthReports !== undefined) {
     localStorage.setItem('pierreMonthReports', JSON.stringify(
       driveIsNewer ? (data.pierreMonthReports || {}) : { ...data.pierreMonthReports, ...getPierreMonthReports() }
+    ));
+  }
+  if (data?.serveurMonthReports !== undefined) {
+    localStorage.setItem('serveurMonthReports', JSON.stringify(
+      driveIsNewer ? (data.serveurMonthReports || {}) : { ...data.serveurMonthReports, ...getServeurMonthReports() }
     ));
   }
   if (driveIsNewer) {
@@ -345,6 +351,24 @@ export function getPierreMonthReports() {
 export function savePierreMonthReports(r) {
   localStorage.setItem('pierreMonthReports', JSON.stringify(r));
   scheduleDriveSync();
+}
+
+// --- Serveur Month Reports (carry-over for servers in monthly mode) ---
+export function getServeurMonthReports() {
+  try { return JSON.parse(localStorage.getItem('serveurMonthReports') || '{}'); } catch { return {}; }
+}
+export function saveServeurMonthReports(r) {
+  localStorage.setItem('serveurMonthReports', JSON.stringify(r));
+  scheduleDriveSync();
+}
+
+// Toggle monthly mode on a server (stores flag in personne object)
+export function setPersonneMensuel(key, mensuel) {
+  const personnes = getPersonnes();
+  const p = personnes.find((p) => p.key === key);
+  if (!p) return;
+  if (mensuel) p.mensuel = true; else delete p.mensuel;
+  savePersonnes(personnes);
 }
 
 // Reset Pierre: delete all his fichesPierre + hide his received notes
