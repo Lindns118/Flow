@@ -171,7 +171,7 @@ ${bopSection}${bkSection}
 <p class="grand-total">Total Général : ${fmt(totalGeneral)} €</p>
 <p class="formule">${formula}</p>
 ${bopGlobal !== 0 ? `<p class="bop-global">BOP total : ${fmt(bopGlobal)} €</p>` : ''}
-<script>window.onload=()=>window.print();</script>
+<script>setTimeout(()=>window.print(),400);</script>
 </body></html>`;
 
     const w = window.open('', '_blank');
